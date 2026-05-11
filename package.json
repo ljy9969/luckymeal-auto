@@ -1,0 +1,23 @@
+{
+  "name": "luckymeal-auto",
+  "version": "1.0.0",
+  "description": "Lucky Meal Auto Reservation Script",
+  "main": "index.js",
+  "dependencies": {
+    "axios": "^1.6.8",
+    "dotenv": "^16.4.5",
+    "jimp": "^1.6.1",
+    "node-cron": "^4.2.1",
+    "playwright": "^1.42.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "tesseract.js": "^7.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "schedule": "node scheduler.js",
+    "encrypt": "node encrypt.js",
+    "state": "node state.js show",
+    "summary": "node state.js summary"
+  }
+}
