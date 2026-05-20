@@ -7,12 +7,37 @@ const { decrypt } = require('./crypto');
 chromium.use(stealth);
 
 // ── 환경 변수 ──────────────────────────────────────────────────
-const KAKAO_ID = decrypt(process.env.KAKAO_ID);
-const KAKAO_PW = decrypt(process.env.KAKAO_PW);
 const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK;
-const SOL_PAY_PIN = process.env.SOL_PAY_PIN || '323893';
-// 우선순위대로 탐색 (1순위 → 2순위 → 3순위)
-const DEFAULT_TARGET_SHOPS = ['레밍스', '세련'];
+
+// 멀티 계정 — ACCOUNT_ID 환경변수로 계정 분기 (현재 A 단일 계정 운영)
+// 각 계정마다 별도 .user-data-{ID}, state-{ID}.json, hunt-{ID}.log 사용 → 병렬 실행 가능
+// 자격(kakao id/pw, SOL Pay PIN)은 .env (gitignored)에서만 읽음 — 소스에 하드코딩 금지
+// 2026-05-12: 계정 B(보키베이크/페이북) 제거 — paybooc nProtect 차단을 자동화로 우회 불가
+const ACCOUNT_CONFIGS = {
+    A: {
+        kakaoIdEnv: 'KAKAO_ID',
+        kakaoPwEnv: 'KAKAO_PW',
+        solPayPinEnv: 'SOL_PAY_PIN_A',
+        targetShops: ['레밍스', '세련'],
+        paymentMethod: 'solpay', // 신한 SOLPay
+        chromiumChannel: null,   // Playwright 기본 Chromium
+        label: 'A',
+    },
+};
+
+function getAccountConfig(accountId) {
+    const cfg = ACCOUNT_CONFIGS[accountId];
+    if (!cfg) throw new Error(`Unknown ACCOUNT_ID: ${accountId} (지원: ${Object.keys(ACCOUNT_CONFIGS).join(', ')})`);
+    return {
+        ...cfg,
+        kakaoId: decrypt(process.env[cfg.kakaoIdEnv]),
+        kakaoPw: decrypt(process.env[cfg.kakaoPwEnv]),
+        solPayPin: process.env[cfg.solPayPinEnv] || '',
+    };
+}
+
+const DEFAULT_ACCOUNT_ID = process.env.ACCOUNT_ID || 'A';
+const DEFAULT_TARGET_SHOPS = ACCOUNT_CONFIGS[DEFAULT_ACCOUNT_ID]?.targetShops || ACCOUNT_CONFIGS.A.targetShops;
 
 // 픽업 가능 윈도우 (요일별) — start ~ end+30분 까지 허용
 // 0=일, 1=월, 2=화, 3=수, 4=목, 5=금, 6=토
@@ -134,8 +159,8 @@ function isoWeekKey(date) {
 }
 
 // ── 주문 내역 조회 (이미 결제한 슬롯 동기화) ────────────────
-// /customer/order-history → "예약 및 확정" 탭의 "확정 대기중" 섹션만 파싱
-// 카드 텍스트 예: "미스틱 래빗 · 1개\n확정 내일 14:30 약 22시간 전\n픽업 내일 15:00 ~ 21:30\n총 9,500원 1개"
+// /customer/order-history 페이지에서 "확정 대기" 상태(확정 + 픽업 정보 둘 다 있음) 카드를 직접 탐색
+// 카드 텍스트 예: "에삐 · 1개\n확정 오늘 20:30 약 4시간 전\n픽업 오늘 21:00 ~ 22:00\n총 X원 1개"
 async function fetchOrderHistory(page) {
     try {
         await page.goto('https://app.luckymeal.io/customer/order-history', { waitUntil: 'domcontentloaded' });
@@ -148,48 +173,50 @@ async function fetchOrderHistory(page) {
             await page.waitForTimeout(300);
         }
 
+        // 페이지 카드가 React 렌더링되는 동안 잠시 대기
+        await page.waitForTimeout(1500);
+
         const todayLocal = toLocalDateStr(new Date());
-        const orders = await page.evaluate((todayLocal) => {
+        const result = await page.evaluate((todayLocal) => {
             const localStr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
             const items = [];
+            const stats = { totalEls: 0, hasConfirmed: 0, hasPickup: 0, candidates: 0, matched: 0, sampleText: '' };
 
-            // "확정 대기중" 헤더 — children 있어도 OK ("확정 대기중 1" 처럼 N 개수 span 포함)
-            // 자기 textContent에 "확정 대기중" 포함 + 자기 직계 자식 텍스트도 "확정 대기중" 시작
-            const allEls = [...document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, div, span, section')];
-            const pendingHeader = allEls.find(el => {
-                const t = (el.textContent || '').trim();
-                if (!/^확정\s*대기중/.test(t)) return false;
-                // 부모 노드의 textContent가 "확정 대기중"보다 훨씬 길면 자기가 아니라 부모임 → 스킵
-                if (el.parentElement && el.parentElement !== document.body) {
-                    const parentT = (el.parentElement.textContent || '').trim();
-                    if (parentT === t) return false; // 같은 텍스트 → 부모 우선
-                }
-                return t.length < 30; // 너무 긴 건 컨테이너 전체일 수 있음
-            });
-            if (!pendingHeader) return items;
-
-            // 헤더 부모에서 카드 컨테이너 탐색 (최대 6단계 위로)
-            let container = pendingHeader.parentElement;
-            for (let i = 0; i < 6 && container; i++) {
-                const c = container.querySelectorAll('a[href*="/order/"], li, [class*="card"]');
-                if (c.length > 0) break;
-                container = container.parentElement;
+            // DOM 전체 순회 — children 많지 않은(=리프성) 요소 중 "확정 + 픽업" 둘 다 포함하는 것을 카드로 간주
+            const allEls = document.querySelectorAll('div, li, a, article, section, button');
+            stats.totalEls = allEls.length;
+            const candidates = [];
+            for (const el of allEls) {
+                const text = (el.innerText || '').trim();
+                if (!text || text.length > 800) continue;
+                const hasConfirmed = /확정\s+(오늘|내일|\d{2}\.)/.test(text);
+                const hasPickup = /픽업\s+(오늘|내일|\d{2}\.)/.test(text);
+                if (hasConfirmed) stats.hasConfirmed++;
+                if (hasPickup) stats.hasPickup++;
+                if (!hasConfirmed || !hasPickup) continue;
+                candidates.push({ el, text });
             }
-            if (!container) return items;
+            stats.candidates = candidates.length;
 
-            const cards = container.querySelectorAll('a[href*="/order/"], li, [class*="card"]');
+            // 리프(leaf) candidate 만 유지 — 다른 candidate 를 자식으로 포함하지 않는 element
+            // 부모 컨테이너(주문현황 페이지, 확정 대기중 섹션 등) 가 동일 텍스트 포함해도 자식 카드를 우선
+            const leaves = candidates.filter(c =>
+                !candidates.some(other => other !== c && c.el.contains(other.el))
+            );
+
+            // 페이지 헤더/섹션 텍스트(가게명 아닌 것) 차단
+            const blockedFirstLine = /^(주문현황|예약\s*및\s*확정|취소된\s*주문|확정\s*대기중)/;
             const seen = new Set();
-            for (const card of cards) {
-                const text = (card.innerText || '').trim();
-                if (!/픽업\s*(오늘|내일|\d)/.test(text)) continue;
-                if (seen.has(text)) continue;
-                seen.add(text);
+            for (const c of leaves) {
+                const lines = c.text.split('\n').map(s => s.trim()).filter(Boolean);
+                if (!lines[0] || blockedFirstLine.test(lines[0])) continue;
+                if (seen.has(c.text)) continue;
+                seen.add(c.text);
+                if (!stats.sampleText) stats.sampleText = c.text.slice(0, 200);
 
-                const lines = text.split('\n').map(s => s.trim()).filter(Boolean);
-                const shop = (lines[0] || '').split(/[·•・|]/)[0].trim();
+                const shop = lines[0].split(/[·•・|]/)[0].trim();
 
-                // "픽업 내일 15:00 ~ 21:30" 또는 "픽업 26. 4. 24 (금) 21:00 ~ 21:30"
-                const m = text.match(/픽업\s+(?:(오늘|내일)|(\d{2})\.\s*(\d{1,2})\.\s*(\d{1,2})\s*\([일월화수목금토]\))\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})/);
+                const m = c.text.match(/픽업\s+(?:(오늘|내일)|(\d{2})\.\s*(\d{1,2})\.\s*(\d{1,2})\s*\([일월화수목금토]\))\s*(\d{1,2}):(\d{2})\s*~\s*(\d{1,2}):(\d{2})/);
                 if (!m) continue;
 
                 let pickupDate;
@@ -197,18 +224,27 @@ async function fetchOrderHistory(page) {
                     const offset = m[1] === '내일' ? 1 : 0;
                     const d = new Date(todayLocal + 'T00:00:00');
                     d.setDate(d.getDate() + offset);
-                    pickupDate = localStr(d); // 로컬 시간 기준 (toISOString 안 씀)
+                    pickupDate = localStr(d);
                 } else {
                     pickupDate = `${2000 + parseInt(m[2], 10)}-${String(parseInt(m[3], 10)).padStart(2, '0')}-${String(parseInt(m[4], 10)).padStart(2, '0')}`;
                 }
                 const pickupTime = `${m[5].padStart(2, '0')}:${m[6]} ~ ${m[7].padStart(2, '0')}:${m[8]}`;
 
+                stats.matched++;
                 items.push({ shop, pickupDate, pickupTime, status: 'pending' });
             }
-            return items;
+            return { items, stats };
         }, todayLocal);
 
-        console.log(`[OrderHistory] 확정 대기중 ${orders.length}건${orders.length ? ': ' + orders.map(o => `${o.shop} ${o.pickupDate} ${o.pickupTime}`).join(' | ') : ''}`);
+        const orders = result.items;
+        const s = result.stats;
+        console.log(`[OrderHistory] 확정 대기 ${orders.length}건 (els ${s.totalEls}, 확정 ${s.hasConfirmed}, 픽업 ${s.hasPickup}, 후보 ${s.candidates}, 매칭 ${s.matched})${orders.length ? ': ' + orders.map(o => `${o.shop} ${o.pickupDate} ${o.pickupTime}`).join(' | ') : ''}`);
+        if (s.sampleText) console.log(`[OrderHistory] 샘플 카드: ${s.sampleText.replace(/\n/g, ' / ')}`);
+        // 후보(확정+픽업 둘 다 있는 element)는 있었는데 매칭 0건이면 파서 미스 → 디버그 덤프
+        // 후보 자체가 0이면 그건 정상 "주문 없음" 상태 → dump 안 함 (스크린샷 정책: 오류/실패만)
+        if (orders.length === 0 && s.candidates > 0) {
+            await dumpDebug(page, 'order-history-parser-miss').catch(() => {});
+        }
         return orders;
     } catch (e) {
         console.log('[OrderHistory] 조회 실패:', e.message);
@@ -249,45 +285,95 @@ async function syncStateFromOrderHistory(mainPage) {
 }
 
 // ── Discord ────────────────────────────────────────────────────
-async function sendDiscordMessage(message) {
+// accountLabel 인자로 메시지 앞에 계정 식별자 표시 (병렬 실행 시 어느 계정인지 구분)
+async function sendDiscordMessage(message, accountLabel) {
     if (!DISCORD_WEBHOOK) return;
+    const id = accountLabel || process.env.ACCOUNT_ID || '';
+    const prefix = id ? `[:cake: Dessert-${id}]` : '[:cake: Dessert]';
     try {
-        await axios.post(DISCORD_WEBHOOK, { content: `[:cake: Dessert] ${message}` });
+        await axios.post(DISCORD_WEBHOOK, { content: `${prefix} ${message}` });
     } catch (e) {
         console.error('Discord webhook error:', e.message);
     }
 }
 
+// ── 세션 만료 알림 (rate-limited: 6시간 1회) ─────────────────────
+// 매 사이클마다 Discord 알람 보내면 노이즈. 같은 계정에 대해 마지막 알림 후 6시간 이내면 skip.
+const _sessionAlertMarkers = require('path').join(__dirname, '.session-alert-markers.json');
+async function maybeAlertSessionDead(accountId) {
+    const fs = require('fs');
+    const SIX_HOURS = 6 * 60 * 60 * 1000;
+    let markers = {};
+    try { markers = JSON.parse(fs.readFileSync(_sessionAlertMarkers, 'utf-8')); } catch { }
+    const last = markers[accountId] ? new Date(markers[accountId]).getTime() : 0;
+    if (Date.now() - last < SIX_HOURS) {
+        console.log(`[SessionAlert] ${accountId} — 마지막 알림 후 6시간 이내라 Discord 알림 생략`);
+        return;
+    }
+    markers[accountId] = new Date().toISOString();
+    try { fs.writeFileSync(_sessionAlertMarkers, JSON.stringify(markers, null, 2)); } catch { }
+    const cmd = 'npm run login:a';
+    await sendDiscordMessage(`🔐 카카오 세션 만료 (계정 ${accountId}) — 수동 로그인 필요\n\`${cmd}\` 실행 후 카카오 로그인 + 보안검증 완료 → 자동 사이클 재개`);
+}
+
 // ── Kakao 로그인 (kakao.com 페이지에서 ID/PW 입력) ───────────────
-async function fillKakaoCredentials(page) {
+async function fillKakaoCredentials(page, accountId) {
+    const cfg = getAccountConfig(accountId);
     console.log('[Login] Kakao 로그인 페이지 대기 중...');
     await page.waitForSelector('input[name="loginId"]', { state: 'visible', timeout: 15000 });
-    await page.fill('input[name="loginId"]', KAKAO_ID);
-    await page.fill('input[name="password"]', KAKAO_PW);
-    await page.click('button[type="submit"]');
+    await page.fill('input[name="loginId"]', cfg.kakaoId);
+    await page.fill('input[name="password"]', cfg.kakaoPw);
+    // form 안의 submit 버튼만 클릭 (다른 nav submit 과 혼동 방지)
+    const submitBtn = page.locator('form button[type="submit"]').first();
+    if (await submitBtn.count() === 0) {
+        await page.click('button[type="submit"]');
+    } else {
+        await submitBtn.click();
+    }
 
-    // 2단계 인증 페이지 감지
+    // submit 후 2초 안정화
     await page.waitForTimeout(2000);
+
+    // 진단: 현재 페이지 상태 감지 (2FA / 캡차 / 로그인 에러 / 약관 동의 등)
     const is2FA = await page.locator('text=2단계 인증을 진행해 주세요').isVisible({ timeout: 4000 }).catch(() => false);
     if (is2FA) {
         console.log('[Login] 2단계 인증 감지 → "이 브라우저에서 2단계 인증 사용 안 함" 라디오 클릭');
         const noTwoFARadio = page.locator('text=이 브라우저에서 2단계 인증 사용 안 함').first();
         await noTwoFARadio.waitFor({ state: 'visible', timeout: 5000 });
         await noTwoFARadio.click();
-        console.log('[Login] 라디오 클릭 완료. 카카오톡 앱에서 확인 버튼을 눌러주세요 (최대 2분 대기)...');
+        console.log('[Login] 라디오 클릭 완료. 카카오톡 앱에서 확인 버튼을 눌러주세요 (최대 90초 대기)...');
+    } else {
+        // 2FA 아닌데 여전히 accounts.kakao.com/login 에 머물러 있으면 카카오 측 추가 검증/거절 상태
+        const stillOnKakaoLogin = page.url().includes('accounts.kakao.com/login');
+        if (stillOnKakaoLogin) {
+            const captchaVisible = await page.locator('iframe[src*="captcha"], #captcha, .captcha_box, text=/자동\\s*입력\\s*방지|보안문자/').first().isVisible({ timeout: 800 }).catch(() => false);
+            const errorMsg = await page.locator('[class*="error"], [role="alert"], .desc_error, .txt_error').first().innerText({ timeout: 800 }).catch(() => '');
+            const bodyText = await page.locator('body').innerText().catch(() => '');
+            const snippet = bodyText.replace(/\s+/g, ' ').slice(0, 300);
+            await dumpDebug(page, `kakao-login-stuck-${accountId}`).catch(() => {});
+            const reasons = [];
+            if (captchaVisible) reasons.push('CAPTCHA');
+            if (errorMsg) reasons.push(`에러: ${errorMsg.replace(/\s+/g, ' ').slice(0, 100)}`);
+            reasons.push(`본문: ${snippet}`);
+            const reasonStr = reasons.join(' | ');
+            console.log(`[Login] ⚠️ kakao 로그인 페이지에 머묾 — ${reasonStr}`);
+            // Discord 알림은 maybeAlertSessionDead 에서만 (6시간 1회 rate-limit). 여기선 콘솔만.
+            throw new Error(`Kakao 로그인 미완료 — ${reasonStr.slice(0, 200)}`);
+        }
     }
 
     // 호스트네임 기준으로 luckymeal.io 여부 판단
-    // 성공 케이스는 2~3초 내 끝나므로 15초로 단축 — 실패면 다음 사이클(10분 후)에 자연 재시도
+    // 2FA 푸시 대기 시 폰 탭이 필요해 90초 / 그 외 일반 redirect 는 2~3초면 충분하므로 15초
+    const redirectTimeout = is2FA ? 90000 : 15000;
     await page.waitForURL(
         url => new URL(url).hostname.endsWith('luckymeal.io'),
-        { timeout: 15000 }
+        { timeout: redirectTimeout }
     );
     console.log('[Login] Kakao 로그인 완료. 현재 URL:', page.url());
 }
 
 // ── 럭키밀 로그인 플로우: 내 럭키밀 → 고객이에요 → 카카오톡으로 시작하기 ──
-async function doLuckyMealLogin(page) {
+async function doLuckyMealLogin(page, accountId) {
     console.log('[Login] Step A: "내 럭키밀" 탭 클릭');
     // 하단 네비게이션의 "내 럭키밀" 버튼
     const myLuckyBtn = page.locator('button').filter({ hasText: '내 럭키밀' }).first();
@@ -313,7 +399,7 @@ async function doLuckyMealLogin(page) {
 
         if (page.url().includes('kakao.com')) {
             console.log('[Login] kakao.com 리다이렉트됨 → 로그인 정보 입력 시도');
-            await fillKakaoCredentials(page);
+            await fillKakaoCredentials(page, accountId);
         } else {
             console.log('[Login] 카카오 세션 유지됨 → 즉시 로그인 완료. 현재 URL:', page.url());
         }
@@ -867,51 +953,94 @@ async function selectCoupon(page) {
 //     - true 반환 시 해당 가게 건너뜀 (이미 결제했거나 픽업 윈도우 불일치)
 // 반환: { result: 'paid'|'failed'|'no_slot'|'skipped', shop, pickupTime, pickupDate, weekKey, elapsed, error }
 async function runOnce(opts = {}) {
-    const targetShops = opts.targetShops || DEFAULT_TARGET_SHOPS;
+    const accountId = opts.accountId || process.env.ACCOUNT_ID || 'A';
+    const cfg = getAccountConfig(accountId);
+    const targetShops = opts.targetShops || cfg.targetShops;
     const skipShop = opts.skipShop || (() => false);
-    const result = { result: 'no_slot', shop: null, pickupTime: null, pickupDate: null, weekKey: null, elapsed: 0, error: null };
+    const result = { result: 'no_slot', shop: null, pickupTime: null, pickupDate: null, weekKey: null, elapsed: 0, error: null, accountId };
     const runStart = Date.now();
-    console.log(`[Start] LuckyMeal 자동화 시작 — 타겟: ${targetShops.join(', ')}`);
+    console.log(`[Start] LuckyMeal 자동화 시작 (계정 ${accountId}) — 타겟: ${targetShops.join(', ')}`);
     const headless = opts.headless != null ? opts.headless : (process.env.HEADLESS !== 'false');
-    const args = ['--no-sandbox', '--disable-setuid-sandbox'];
+    // sandbox 비활성은 Linux 전용 — Windows 에선 무시되며 경고 배너만 표시. Windows 에선 제외.
+    const isWin = process.platform === 'win32';
+    const args = isWin ? [] : ['--no-sandbox', '--disable-setuid-sandbox'];
     if (!headless) {
         args.push('--window-position=973,1454');
         args.push('--window-size=1920,1200');
     }
 
-    const USER_DATA_DIR = require('path').join(__dirname, '.user-data');
+    // 계정별 별도 user-data 디렉토리 — 같은 Chromium 바이너리로 병렬 실행 가능
+    const USER_DATA_DIR = require('path').join(__dirname, `.user-data-${accountId}`);
     const LAT = parseFloat(process.env.HOME_LAT || '37.5665');
     const LON = parseFloat(process.env.HOME_LON || '126.9780');
 
     // launchPersistentContext: 쿠키/세션/2FA 신뢰 설정이 .user-data 폴더에 저장됨
     // → 첫 실행 시 2단계 인증 통과 + "이 브라우저에서 사용 안 함" 체크 후 이후 자동 유지
-    const context = await chromium.launchPersistentContext(USER_DATA_DIR, {
+    // channel: 'chrome' 면 시스템 설치된 Chrome 바이너리, null 이면 Playwright 기본 Chromium.
+    // 현재 A 계정만 운영하며 null(기본 Chromium) 사용 — 더 가볍고 stealth 잘 작동.
+    const launchOpts = {
         headless,
         args,
         viewport: { width: 1440, height: 900 },
         userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         geolocation: { latitude: LAT, longitude: LON, accuracy: 10 },
         permissions: ['geolocation'],
-    });
+    };
+    if (cfg.chromiumChannel) {
+        launchOpts.channel = cfg.chromiumChannel;
+        // PG/보안 사이트가 "자동화 제어" 배너 / webdriver 플래그를 보고 차단할 수 있음
+        // → enable-automation flag 제거 + AutomationControlled blink feature 비활성
+        launchOpts.ignoreDefaultArgs = ['--enable-automation'];
+        launchOpts.args = [...args, '--disable-blink-features=AutomationControlled'];
+    }
+    const context = await chromium.launchPersistentContext(USER_DATA_DIR, launchOpts);
     // launchPersistentContext가 기본 about:blank 탭을 만들기 때문에 newPage 호출 시 탭 2개가 됨.
     // 기존 탭을 재사용해서 단일 탭으로 유지.
     const page = context.pages()[0] || await context.newPage();
 
+    // 스케줄러는 autoLogin: false 로 호출 — 절대 자동 카카오 로그인 시도하지 않음
+    // 카카오 OAuth 재시작이 사용자가 manual-login.js 로 저장한 세션을 매번 무효화시키는 문제 회피.
+    // 세션이 만료되면 Discord 1회 알림 + 사이클 종료 → 사용자가 `npm run login:a` 로 재로그인
+    const autoLogin = opts.autoLogin !== false;
+
     try {
-        // ── STEP 1: 접속 ─────────────────────────────────────
-        console.log('[Step 1] https://luckymeal.io 접속');
-        await page.goto('https://luckymeal.io', { waitUntil: 'domcontentloaded' });
-        // networkidle은 럭키밀 analytics/long-poll로 가끔 끝나지 않음 → 5초만 시도하고 무시
+        // ── STEP 1: 보호된 /customer 경로로 직행 ─────────────
+        // 로그인 안 됐으면 /customer 가 자동으로 marketing 홈으로 redirect (또는 빈 상태)
+        console.log('[Step 1] https://app.luckymeal.io/customer 접속');
+        await page.goto('https://app.luckymeal.io/customer', { waitUntil: 'domcontentloaded' });
         await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => { });
 
-        // ── STEP 2: 로그인 여부 확인 — "집 +3km" 헤더로 판단 ────
-        console.log('[Step 2] 로그인 상태 확인 (집 +3km 헤더 존재 여부)');
-        const isLoggedIn = await page.locator('p.truncate.typo-title.font-semibold')
-            .first().isVisible({ timeout: 5000 }).catch(() => false);
+        // ── STEP 2: 로그인 여부 확인 — URL 우선 + 헤더 보조 ────
+        // URL 이 /customer 잔존 → 로그인된 상태 (헤더 못 봐도 false-negative 회피)
+        // URL 이 다른 곳(/, /login, kakao)으로 redirect → 진짜 로그아웃
+        console.log('[Step 2] 로그인 상태 확인');
+        // 헤더 15초까지 대기. 그동안 URL 변화도 같이 감지(redirect 빠른 회피).
+        const isLoggedIn = await (async () => {
+            const headerLoc = page.locator('p.truncate.typo-title.font-semibold').first();
+            // 헤더 보이면 즉시 true
+            const headerSeen = await headerLoc.isVisible({ timeout: 15000 }).catch(() => false);
+            if (headerSeen) return true;
+            // 헤더 못 본 경우 — URL 로 재판정
+            const u = page.url();
+            const isCustomerUrl = /\/customer(\/|\?|$|#)/.test(u) && !u.includes('auth/');
+            if (isCustomerUrl) {
+                console.log(`[Step 2] 헤더 timeout 이지만 URL 이 /customer 잔존(${u}) — 로그인된 것으로 간주, Step 3 가 후속 검증`);
+                return true;
+            }
+            console.log(`[Step 2] 헤더 없음 + URL 도 /customer 아님(${u}) — 로그아웃 확정`);
+            return false;
+        })();
 
         if (!isLoggedIn) {
-            console.log('[Step 2] 로그인 안 됨 → 럭키밀 로그인 플로우 시작');
-            await doLuckyMealLogin(page);
+            if (!autoLogin) {
+                console.log(`[Step 2] ⚠️ 로그인 세션 없음 — 자동 로그인 비활성(스케줄 모드). 'npm run login:${accountId.toLowerCase()}' 로 수동 로그인 필요`);
+                await maybeAlertSessionDead(accountId);
+                result.result = 'failed';
+                result.error = `세션 만료 (계정 ${accountId}) — 수동 로그인 필요`;
+                return result;
+            }
+            console.log('[Step 2] 로그인 안 됨 → 럭키밀 로그인 플로우 시작 (autoLogin=true)');
+            await doLuckyMealLogin(page, accountId);
             await page.waitForLoadState('networkidle').catch(() => {});
             // 로그인 직후 페이지가 완전 렌더링될 시간 (React 초기 마운트 대응)
             await page.waitForTimeout(1500);
@@ -966,12 +1095,21 @@ async function runOnce(opts = {}) {
                 console.log('[Step 3] ⚠️ 정렬 버튼을 찾을 수 없습니다.');
             }
         } catch (e) {
-            console.log('[Step 3] 위치 헤더 없음 — 로그인 실패 가능성:', e.message);
-            result.result = 'failed';
-            result.error = `로그인 실패 또는 위치 헤더 없음: ${e.message}`;
-            await sendDiscordMessage(`❌ 로그인 실패 — 위치 헤더 없음. 헤드리스 세션 확인 필요.`);
-            // finally 블록이 result 정리 + 브라우저 종료 처리
-            return result;
+            // URL 잔존 여부로 판정 — 헤더만 못 잡힌 거면 페이지 렌더링 지연, Step 5 가게 탐색은 진행
+            const curUrl = page.url();
+            let onCustomer = false;
+            try { onCustomer = /\/customer(\/|\?|$|#)/.test(curUrl) && !curUrl.includes('auth/'); } catch { }
+            if (onCustomer) {
+                console.log(`[Step 3] ⚠️ 헤더/정렬 timeout 이지만 URL 은 /customer (${curUrl}) — 렌더링 지연 추정, Step 4~5 진행`);
+                // Discord 알림 안 보냄 — 일시적 렌더링 지연일 가능성 높음
+            } else {
+                console.log('[Step 3] 위치 헤더 없음 + URL 도 /customer 아님 — 세션 만료:', e.message);
+                result.result = 'failed';
+                result.error = `세션 만료 추정 (URL=${curUrl}): ${e.message}`;
+                // Discord 알림은 maybeAlertSessionDead 에서 6시간 1회 rate-limit
+                await maybeAlertSessionDead(accountId);
+                return result;
+            }
         }
 
         // ── STEP 4: "예약 가능만" 필터 비활성화 ─────────────
@@ -1003,7 +1141,7 @@ async function runOnce(opts = {}) {
         let foundAndReserved = false;
 
         for (const shop of targetShops) {
-            console.log(`\n[Step 5] '${shop}' 탐색 시작`);
+            console.log(`[Step 5] '${shop}' 탐색 시작`);
 
             // 스크롤하면서 해당 가게 카드를 찾음
             const shopLocator = () => page.locator('li').filter({
@@ -1038,7 +1176,7 @@ async function runOnce(opts = {}) {
             // ── 예약 불가 뱃지 확인 (재고 없음 / N분·N시간 전 예약마감 / 매진 / 다음 픽업 ... 예정) ─────────
             // 매칭되면 가게 상세 페이지 진입 없이 즉시 다음 가게로
             const cardText = (await shopCard.innerText().catch(() => '')).trim();
-            const unavailMatch = cardText.match(/오늘\s*재고\s*없음|\d+\s*(?:분|시간)\s*전\s*(?:예약\s*마감|매진)|예약\s*마감|예약\s*종료|매진|다음\s*픽업\s*\d+\/\d+\([일월화수목금토]\)\s*예정|오픈\s*준비\s*중/);
+            const unavailMatch = cardText.match(/오늘\s*재고\s*없음|\d+\s*(?:분|시간)\s*전\s*(?:예약\s*마감|매진)|예약\s*마감|예약\s*종료|매진|다음\s*픽업\s*\d+\/\d+\([일월화수목금토]\)\s*예정|(?:오늘|내일)\s*\d{1,2}:\d{2}\s*픽업\s*예정|오픈\s*준비\s*중/);
             if (unavailMatch) {
                 console.log(`[Step 5] '${shop}' → ${unavailMatch[0]} → 건너뜀 (가게 페이지 미진입)`);
                 continue;
@@ -1254,7 +1392,7 @@ async function runOnce(opts = {}) {
                 }
                 console.log(`[Step 8-0] ✅ 토스 frame 확보: ${tossFrame.url()}`);
 
-                // 8-1. "신한" 카드 선택
+                // 8-1. "신한" 카드 선택 (SOL Pay 경로)
                 console.log('[Step 8-1] 신한카드 선택');
                 const shinhanBtn = tossFrame.locator('text=신한').first();
                 await shinhanBtn.waitFor({ state: 'visible', timeout: 10000 });
@@ -1524,7 +1662,8 @@ async function runOnce(opts = {}) {
 
                     // 9-3. nProtect 이미지 키패드 — img.kpd-image-button + div.kpd-data ──
                     // .kpd-data 는 절대좌표 div로 각 숫자의 클릭 영역. inline style 로 정확 위치 식별.
-                    const pin = SOL_PAY_PIN;
+                    const pin = cfg.solPayPin;
+                    if (!pin) throw new Error(`SOL_PAY_PIN 미설정 (env: ${cfg.solPayPinEnv})`);
                     const MAX_PIN_ATTEMPTS = 10;
 
                     // 키패드 frame + 이미지 + 클릭 영역 div 핸들들을 찾는 헬퍼

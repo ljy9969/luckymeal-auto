@@ -33,13 +33,17 @@ const logTime = () => {
 };
 
 // ── 파일 로깅 ──────────────────────────────────────────────
+// 현재 단일 계정 운영(A) → logs/hunt.log 한 파일에 누적
+// (멀티 계정 확장 시 ACCOUNT_ID 별로 hunt-{ID}.log 분리할 수 있도록 ACCOUNT_ID 자체는 유지)
+const ACCOUNT_ID = process.env.ACCOUNT_ID || 'A';
 const LOG_DIR = path.join(__dirname, 'logs');
 if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
 const LOG_FILE = path.join(LOG_DIR, 'hunt.log');
 
 // 어제 이전 로그 정리 — createWriteStream(append) 직전에 실행해야 새 사이클 내용이 안 잘림
-// 1) 단일 누적 파일 hunt.log 가 어제 mtime이면 truncate (당일만 보존)
-// 2) 기존 scheduler-*.log (날짜 포맷 시절 잔존) 일괄 삭제
+// 1) hunt.log 가 어제 mtime이면 truncate (당일만 보존)
+// 2) 기존 hunt-*.log (멀티계정 시절 잔존) 일괄 삭제
+// 3) 기존 scheduler-*.log (날짜 포맷 시절 잔존) 일괄 삭제
 (function cleanupOldLogs() {
     try {
         const today = new Date();
@@ -47,6 +51,10 @@ const LOG_FILE = path.join(LOG_DIR, 'hunt.log');
         for (const f of fs.readdirSync(LOG_DIR)) {
             const fp = path.join(LOG_DIR, f);
             if (f.startsWith('scheduler-') && f.endsWith('.log')) {
+                fs.unlinkSync(fp);
+                continue;
+            }
+            if (/^hunt-[A-Z]\.log$/.test(f)) {
                 fs.unlinkSync(fp);
                 continue;
             }
@@ -63,18 +71,40 @@ const logStream = fs.createWriteStream(LOG_FILE, { flags: 'a' });
 const origLog = console.log.bind(console);
 const origErr = console.error.bind(console);
 // prefix는 시간만 (HH:MM:SS) — 사이클 시작 배너에 YY-MM-DD HH:MM:SS 가 들어 있어 날짜는 그쪽에서 식별
+// 재귀 방지 — writeLog 안에서 origLog/origErr 가 EPIPE 던지면 uncaughtException → console.error → writeLog 무한 루프
+// 폭주 가드: logStream.write 실패 시 silent 처리, origLog/origErr 호출도 try-catch 로 감쌈
+let _logErrorOnce = false;
 const writeLog = (args) => {
-    const line = `[${logTime()}] ${args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ')}\n`;
-    logStream.write(line);
+    try {
+        const msg = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ');
+        // 사이클 배너만 timestamp 없이 그대로 — 빈 줄 + 배너로 시각적 분리
+        // (그 외 \n 시작 메시지는 일반 timestamp 로 prefix)
+        const line = msg.startsWith('\n=== ') ? `${msg}\n` : `[${logTime()}] ${msg}\n`;
+        logStream.write(line);
+    } catch (e) {
+        if (!_logErrorOnce) {
+            _logErrorOnce = true;
+            try { fs.appendFileSync(LOG_FILE, `[${logTime()}] [LOG-ERROR] ${e.message}\n`); } catch {}
+        }
+    }
 };
-console.log = (...a) => { origLog(...a); writeLog(a); };
-console.error = (...a) => { origErr(...a); writeLog(a); };
-process.on('uncaughtException', (e) => {
-    console.error('[Uncaught]', e.stack || e.message);
-});
-process.on('unhandledRejection', (e) => {
-    console.error('[UnhandledRejection]', e?.stack || e?.message || e);
-});
+console.log = (...a) => { try { origLog(...a); } catch {} writeLog(a); };
+console.error = (...a) => { try { origErr(...a); } catch {} writeLog(a); };
+
+// uncaughtException / unhandledRejection 핸들러는 절대 console.* 를 부르지 말 것
+// (EPIPE 등 stdout/stderr 깨진 상황에서 console.error 가 다시 uncaughtException 을 던져 재귀 폭주)
+// 직접 fs.appendFileSync 로 파일에만 기록
+let _fatalLogged = false;
+const fatalLog = (tag, e) => {
+    if (_fatalLogged) return;
+    _fatalLogged = true;
+    const msg = `[${logTime()}] [${tag}] ${(e && (e.stack || e.message)) || e}\n`;
+    try { fs.appendFileSync(LOG_FILE, msg); } catch {}
+    // 프로세스를 종료시켜 좀비/폭주 방지. Task Scheduler 가 다음 사이클에 새로 시작
+    setTimeout(() => process.exit(1), 100);
+};
+process.on('uncaughtException', (e) => fatalLog('Uncaught', e));
+process.on('unhandledRejection', (e) => fatalLog('UnhandledRejection', e));
 
 // 주간 슬롯 보유 여부 — 픽업 일자 기준 ISO 주차
 function hasWeekSlot(date = new Date()) {
@@ -97,9 +127,8 @@ async function runCycle(mode) {
     }
 
     try {
-        const targetShops = ['레밍스', '세련'];
-
-        console.log(`\n=== [Cycle] ${logDateTime()} 시작 (mode=${mode}) ===`);
+        // 타겟 가게는 index.js의 ACCOUNT_CONFIGS에서 자동 결정 (A=레밍스/세련)
+        console.log(`\n=== [Cycle] ${logDateTime()} 시작 (계정 ${ACCOUNT_ID}, mode=${mode}) ===`);
 
         // skipShop: 같은 가게 + 같은 픽업일 중복만 차단 (그 주의 다른 가게/다른 날짜는 허용)
         const skipShop = async (shop, pickupTime, pickupMatch) => {
@@ -120,7 +149,8 @@ async function runCycle(mode) {
         const useHeadless = process.env.SCHEDULER_HEADLESS === 'true';
         let result;
         try {
-            result = await runOnce({ targetShops, headless: useHeadless, skipShop });
+            // autoLogin: false — 스케줄 사이클은 자동 카카오 로그인 시도 금지 (세션 무효화 방지)
+            result = await runOnce({ accountId: ACCOUNT_ID, headless: useHeadless, skipShop, autoLogin: false });
         } catch (e) {
             console.error(`[Cycle:${mode}] runOnce 예외:`, e.stack || e.message);
             result = { result: 'failed', error: e.message };

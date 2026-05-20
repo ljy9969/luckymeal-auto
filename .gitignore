@@ -5,11 +5,15 @@
 
 # 운영 데이터 (PC별 로컬, sync X)
 state.json
+state-*.json
+state-*.json.lock
 state.*.json
 *.state.json
+.session-alert-markers.json
 
 # 브라우저 프로필 (cookies/sessions/login — 절대 push 금지)
 .user-data/
+.user-data-*/
 .edge-profile/
 .chrome-profile/
 

@@ -2,10 +2,31 @@
 
 > 최종 갱신: 2026-04-29 — Windows Task Scheduler + 헤드리스 백그라운드 운영 전환, 위치 필터 UI 변경(슬라이더) 대응, 모든 시각 표기 KST 로컬 통일.
 
+## ⚠️ 운영 정책 (2026-05-12~)
+- **스케줄 사이클은 절대 자동 카카오 로그인하지 않음** (`autoLogin: false`). 자동 로그인 시도가 kakao OAuth를 매번 재시작 → 사용자가 manual-login으로 저장한 세션을 무효화시키는 자체-파괴 루프 발생했음
+- 사이클이 `/customer` 진입 후 헤더 못 찾으면 → Discord 알림 (6시간 rate-limit) + 사이클 종료. 사용자가 직접 재로그인:
+  ```
+  npm run login:a    # 계정 A 카카오 수동 로그인 + 보안검증 (캡차/2FA) 통과
+  ```
+- `manual-login.js` 와 scheduler 의 chromium 옵션은 **동일** (viewport 1440×900, userAgent 동일) → fingerprint 일치로 세션 안정성 확보
+- Task Scheduler 가 비활성 (Disabled) 상태일 때: 수동 로그인 완료 후 `Enable-ScheduledTask -TaskName LuckyMealAuto_A` 로 재개
+
 ## 1. 프로젝트 개요
-- **목표:** `luckymeal.io`에서 우선순위 가게(레밍스/세련)의 잔여 슬롯을 픽업 가능 시간대 매칭하여 자동 예약~결제 + 스케줄링. 미스틱 래빗은 2026-04-30부터 타겟에서 제외.
-- **주요 파일:** `index.js` (단일 사이클 자동화) / `scheduler.js` (cron + 로깅 + 락 사이클 래퍼) / `state.js` (영속 상태 + 로컬 시각 헬퍼) / `crypto.js` / `eng.traineddata` (5MB OCR 모델) / `run-silent.vbs` (Task Scheduler가 호출하는 무콘솔 런처) / `register-task.ps1` (Task Scheduler 등록 스크립트)
-- **실행 (운영 권장):** Windows Task Scheduler `LuckyMealAuto` (10분 간격, 매일 09:00~21:50). 자세한 등록은 §3 참조.
+- **목표:** `luckymeal.io`에서 우선순위 가게의 잔여 슬롯을 픽업 가능 시간대 매칭하여 자동 예약~결제 + 스케줄링. 멀티 계정 인프라는 유지하지만 현재 단일 계정 A 운영.
+- **계정 구성** (`index.js` 의 `ACCOUNT_CONFIGS`):
+  | ACCOUNT_ID | 타겟 가게 | userDataDir | state | log |
+  |------------|----------|-------------|-------|-----|
+  | A | 레밍스, 세련 | `.user-data-A` | `state-A.json` | `hunt.log` |
+
+  > 2026-05-12: 계정 B(보키베이크/페이북) 완전 제거. 페이북 결제 시 nProtect 키보드보안 검증을 playwright Chromium 에서 통과 못 해 자동화 불가. 보키베이크 슬롯은 사용자가 수동으로 잡아야 함.
+
+- **결제 수단 (`ACCOUNT_CONFIGS.paymentMethod`)**
+  | 계정 | 결제 | PIN env |
+  |------|------|---------|
+  | A | 신한 SOL Pay (nProtect 이미지 키패드 OCR) | `SOL_PAY_PIN_A` |
+
+- **주요 파일:** `index.js` (단일 사이클 자동화 + 계정 분기) / `scheduler.js` (cron + 로깅 + 락 사이클 래퍼) / `state.js` (영속 상태, 계정별 파일 자동 분기) / `crypto.js` / `eng.traineddata` (5MB OCR 모델) / `run-silent.vbs` (Task Scheduler 호출, 계정 ID 인자 받음) / `register-task.ps1` (`LuckyMealAuto_A` 태스크 등록)
+- **실행 (운영 권장):** Windows Task Scheduler `LuckyMealAuto_A` (10분 간격, 매일 09:00~21:50). 자세한 등록은 §3 참조.
 - **실행 (수동/디버깅):**
   - 단일 사이클 1회 (CLI): `node index.js`
   - 스케줄러 즉시 1회 실행: `node scheduler.js --once`
@@ -19,13 +40,13 @@
 3. **주문내역 동기화 (Step 4.5):** 별도 탭(`auxPage`)에서 `/customer/order-history` 파싱 → "확정 대기중" 모든 주문을 `state.weeklySlots[weekKey]` 에 반영. 메인 페이지는 절대 navigate 안 함 (필터 보존).
 4. **가게 탐색 (Step 5):** 우선순위 순회 (레밍스 → 세련). 각 가게마다:
    - 마우스 휠 스크롤 + scrollHeight 변화 감지로 즉시 발견
-   - 예약 불가 뱃지 (`오늘 재고 없음` / `N분/시간 전 예약마감` / `N분 전 매진` / `매진` / `다음 픽업 M/D(요일) 예정` / `오픈 준비중`) 통합 감지 → 가게 페이지 미진입 + 다음 가게로
+   - 예약 불가 뱃지 (`오늘 재고 없음` / `N분/시간 전 예약마감` / `N분 전 매진` / `매진` / `다음 픽업 M/D(요일) 예정` / `오늘/내일 HH:MM 픽업 예정` / `오픈 준비중`) 통합 감지 → 가게 페이지 미진입 + 다음 가게로
    - **픽업 시간 매칭** (PICKUP_WINDOWS): 결제일+1일(내일) 또는 당일(오늘) 기준으로 ISO 요일 + 사용자 윈도우(start 고정 / end+30분) 겹침 검사
    - **skipShop 정책**: 같은 가게 + 같은 픽업일 중복만 차단
    - 발견 시 5단계 클릭 폴백 (li / 카드 내부 / 마우스 좌표 / 가게명 / cursor 영역) + 네비게이션 검증
 5. **예약 진행 (Step 6~7):** 동적 폴링으로 다음(1/3) → (2/3) → 결제하기 → orderConfirm 페이지의 결제하기. **쿠폰 자동 선택**: "사용가능한 쿠폰 없음" / 이미 적용 / 첫 라디오 선택 + 적용하기 자동 처리.
 6. **토스 페이먼츠 (Step 8):** frame 동적 탐색 → 신한카드 선택 → Radix UI 약관 체크박스 (4단계 폴백) → 다음 → SOL Pay 클릭.
-7. **신한 SOL Pay PIN 입력 (Step 9):** `<img class="kpd-image-button">` + `<div class="kpd-data">` 12개. `getBoundingClientRect` + DPR 보정 + Jimp 전처리(invert / 4x scale / greyscale / contrast / binarize / 40px 흰 패딩) + 양 polarity OCR + 6 psm 모드. PIN 입력 후 `#app_pwd.value` 길이 폴링으로 nProtect 처리 지연 대응. **첫 시도 1회로 결제 성공** (실측 25초 사이클).
+7. **결제 (Step 8~9):** `paymentMethod: 'solpay'` (신한 SOL Pay) — `<img class="kpd-image-button">` + `<div class="kpd-data">` nProtect 이미지 키패드. OCR(Jimp 전처리 + Tesseract 양 polarity) 로 숫자-위치 맵 → 좌표 클릭. PIN 입력 후 `#app_pwd.value` 길이 폴링. 멀티 결제 수단 분기 인프라(`ACCOUNT_CONFIGS.paymentMethod`)는 유지(향후 확장 대비).
 
 ## 3. 스케줄링 — Windows Task Scheduler + VBS (백그라운드 실행)
 - **현재 권장**: Windows Task Scheduler가 10분마다 `run-silent.vbs` → `node scheduler.js --once` 호출. 콘솔 창 없음, 사용자 로그인 시 자동 동작.
@@ -102,9 +123,10 @@
 **공휴일 처리 (2026-04-30~)**: 평일(월~금)이 공공데이터 특일 API 기준 공휴일이면 자동으로 주말(00:00~23:59) 윈도우로 분류. 공휴일 Set은 runOnce 시작 직후 (오늘+내일 월) 1회 fetch + 프로세스 캐시. `HOLIDAY_API_KEY` 미설정/API 오류 시 fallback = 요일 기반만 사용.
 
 ## 6. 환경 변수 (`.env`)
-- `KAKAO_ID`, `KAKAO_PW` — 암호화된 카카오 자격 (crypto.js)
+- `KAKAO_ID` / `KAKAO_PW` — 계정 A 카카오 자격 (crypto.js로 암호화)
+- `SOL_PAY_PIN_A` — 신한 SOL Pay PIN (**plain text**). .env는 gitignored. 소스 하드코딩 금지(2026-05-11~)
 - `DISCORD_WEBHOOK` — Discord 알림 webhook URL
-- `SOL_PAY_PIN` — 신한 SOL Pay PIN (기본 `323893`)
+- `ACCOUNT_ID` — `A` 또는 `B`. Task Scheduler가 run-silent.vbs를 통해 주입. 미설정 시 기본 `A`
 - `HEADLESS` — `false` 면 비-headless (기본 true, CLI용)
 - `SCHEDULER_HEADLESS` — `true` 일 때 스케줄러도 헤드리스. **현재 run-silent.vbs가 자동으로 true 주입** (Task Scheduler 경유). 세션 깨지면 false로 원복하고 .user-data 재생성.
 - `FORCE_LOCATION_SETUP` — `1` 이면 Step 3에서 위치가 이미 +3km여도 setupLocationFilter 강제 실행 (디버깅용)
@@ -123,18 +145,23 @@
 - **node-cron 콘솔 죽으면 스케줄러 정지 (2026-04-29)** → Windows Task Scheduler `LuckyMealAuto` + `run-silent.vbs` (wscript, 콘솔 창 없음) + `register-task.ps1` 등록 스크립트로 전환. 10분 간격 fire & exit
 - **헤드리스 모드 검증 (2026-04-29)** → `.user-data` 가 비-headless로 한 번 생성되어 있으면 `SCHEDULER_HEADLESS=true` 로 카카오 세션 그대로 사용 가능. 헤드리스 사이클 12~18초로 더 빠름. `run-silent.vbs` 가 자동으로 env 주입
 - **Step 1 networkidle 30초 timeout (2026-04-29)** → 럭키밀이 분석/long-poll 요청을 띄워둬서 networkidle 도달 못 함 → 5초 timeout + swallow로 변경 (DOM 로드는 이미 완료 상태). Step 6 goBack 후 두 곳도 같은 가드
-- **카카오 로그인 redirect 실패 → "위치 헤더 없음" (2026-05-07~08)** → 카카오 측 2FA/지연으로 luckymeal.io redirect 안 되면 fillKakaoCredentials의 waitForURL이 timeout 후 throw, doLuckyMealLogin catch가 swallow → Step 3로 진입해 12초 더 낭비(헤드리스라 위치 헤더 없음). 수정 (3단계로 강화):
-  - (1) fillKakaoCredentials timeout 120s → 30s → **15s** (성공 시 2~3초면 끝나므로 길게 기다릴 이유 없음)
+- **카카오 OAuth 자체-파괴 루프 (2026-05-12)** → scheduler 매 사이클이 Step 2 false-negative → doLuckyMealLogin 실행 → "카카오톡으로 시작하기" 클릭 → 카카오 OAuth 재시작 → 카카오 보안 검증(`"안전한 서비스 이용을 위해 아래 문제에 답해 주세요"` 본문) → 세션 revoke → 사용자가 manual-login.js 로 매번 다시 로그인. 해결: **scheduler 는 `autoLogin: false` 로 호출** → Step 2 logged-out 감지 시 자동 로그인 시도 X, Discord 알림(6시간 rate-limit) + 사이클 종료. 사용자가 `npm run login:a/b` 로 1회 수동 처리 후 세션 영구 유지. Step 1 진입 경로를 `https://luckymeal.io` (마케팅 홈) → `https://app.luckymeal.io/customer` (보호 라우트)로 변경해 로그인 상태 검증 신뢰성 향상
+- **카카오 로그인 redirect 실패 → "위치 헤더 없음" (2026-05-07~08)** → 카카오 측 2FA/지연으로 luckymeal.io redirect 안 되면 fillKakaoCredentials의 waitForURL이 timeout 후 throw, doLuckyMealLogin catch가 swallow → Step 3로 진입해 12초 더 낭비(헤드리스라 위치 헤더 없음). 수정 (4단계로 강화):
+  - (1) fillKakaoCredentials timeout 120s → 30s → **15s** (일반 redirect는 2~3초)
   - (2) Step 2 직후 URL 검증해 luckymeal.io 아니면 즉시 result.failed 종료
   - (3) URL 검증을 substring(`includes`) → **hostname.endsWith** 으로 변경. 카카오 로그인 URL `accounts.kakao.com/login?continue=https%3A%2F%2Fapp.luckymeal.io%2Fcustomer` 의 continue 쿼리에 luckymeal.io 가 들어 있어 substring 검사가 거짓 통과하던 버그 수정
+  - (4) **2FA 푸시 감지 시 90s, 그 외 15s** 동적 timeout (2026-05-11) — 폰 탭이 필요한 2FA 케이스는 15s로 부족했음
   - 다음 사이클(10분 후)에 자연 재시도. 실패 사이클 시간 ~143s → ~17s 로 단축
+- **멀티 계정 인프라 (2026-05-11)** → 같은 Chromium에서 여러 계정 병렬 실행 지원. 계정별 `.user-data-{ID}` 격리 → Chromium ProfileLock 충돌 없음. state, log 도 각각 분리. run-silent.vbs 가 첫 번째 인자로 받은 계정 ID를 `ACCOUNT_ID` env로 주입. Discord 메시지 prefix 에 계정 라벨 자동 추가. **현재는 단일 계정 A 운영** (B 계정 제거 — 아래 참조).
+- **SOL Pay PIN 소스 하드코딩 제거 (2026-05-11)** → index.js의 `SOL_PAY_PIN = process.env.SOL_PAY_PIN || '323893'` 에서 fallback PIN 제거. 계정별 `SOL_PAY_PIN_A` env로 분리. .env 는 gitignored 이므로 git에 PIN 노출 안 됨. PIN 미설정으로 Step 9 진입 시 명확한 에러 throw
+- **계정 B 제거 (2026-05-12)** → 보키베이크 계정(ljyae@naver.com, 비씨/페이북 결제) 자동화 시도 실패로 제거. paybooc 가 nProtect 보안프로그램(Windows service + 키보드보안 + 페이지측 detection JS)을 요구하는데, playwright 가 launch 한 chromium(`channel: 'chrome'` 시스템 Chrome + `.user-data-B` 별도 프로필 포함)에서 detection 항상 fail → `ui.vpay.co.kr/web2/common/nonInstallView` 차단. nProtect Chrome 확장이 사용자 평소 Default 프로필에조차 없는 걸로 보아 native protocol handler 또는 process injection 기반 검증으로 추정되며 둘 다 자동화로 우회 불가. `ACCOUNT_CONFIGS.B`, `payViaPaybooc()`, `LuckyMealAuto_B` 태스크, `.user-data-B`, `state-B.json`, `hunt-B.log`, `KAKAO_ID_B/PW_B/SOL_PAY_PIN_B` env, `npm run login:b` 모두 삭제. 보키베이크 슬롯은 사용자가 평소 Chrome 에서 수동 처리.
 - **모든 시각 표기 KST 통일 (2026-04-29)** → 로그 prefix / 로그 파일명 / state.json (paidAt, history.at, lock.since) / 디버그 스크린샷 파일명 모두 ISO Z → `YYYY-MM-DD HH:mm:ss` (또는 `YYYYMMDD-HHmmss` 파일명용) 로컬 포맷. `localDateStr()` / `nowLocal()` 헬퍼 (state.js, scheduler.js)
 
 ## 8. 다음 작업 후보
 1. ~~**결제 실패 시 다음 가게로 진행**~~ — Step 9 결제 실패 시 메인 페이지(`/customer`) 복귀 후 다음 가게 시도하도록 변경 (2026-04-30). 성공 시에만 break.
 2. ~~**PM2 / Windows 서비스 등록**~~ — Task Scheduler 방식으로 해결 (2026-04-29)
 3. **재고 폴링 + 알림 모드** — 슬롯 등장 즉시 알림만 (예약은 수동)
-4. **다중 사용자 지원** — `.user-data` 디렉토리 분리
+4. ~~**다중 사용자 지원** — `.user-data` 디렉토리 분리~~ (2026-05-11 완료: ACCOUNT_ID 기반 분기)
 5. **OrderHistory 파서 보강** — "확정 대기중" 카드 컨테이너 셀렉터 정교화 (현재 0건 반환되는 환경 존재)
 6. **주간 요약 별도 트리거** — Task Scheduler 모드에서는 cron이 안 돌아 금 18시 자동 발송 미동작. 별도 작업스케줄 또는 Hunt 사이클 내 "현재 시각이 금 18시면" 인라인 호출 필요
 

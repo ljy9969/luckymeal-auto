@@ -18,6 +18,7 @@
     "schedule": "node scheduler.js",
     "encrypt": "node encrypt.js",
     "state": "node state.js show",
-    "summary": "node state.js summary"
+    "summary": "node state.js summary",
+    "login:a": "node manual-login.js A"
   }
 }

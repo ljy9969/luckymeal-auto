@@ -2,7 +2,10 @@
 const fs = require('fs');
 const path = require('path');
 
-const STATE_PATH = path.join(__dirname, 'state.json');
+// 계정별 상태 파일 — ACCOUNT_ID 환경변수로 분기 (기본 A)
+// 병렬 실행 시 각 프로세스가 다른 state-{ID}.json 을 점유 → 락 충돌 없음
+const ACCOUNT_ID = process.env.ACCOUNT_ID || 'A';
+const STATE_PATH = path.join(__dirname, `state-${ACCOUNT_ID}.json`);
 const LOCK_STALE_MS = 5 * 60 * 1000; // 5분 — 죽은 프로세스 락 무효화
 
 function read() {
@@ -106,30 +109,68 @@ function getWeekSlot(weekKey) {
 }
 
 // 락 관리 — 동시 실행 방지
-function acquireLock() {
-    const s = read();
-    const now = Date.now();
-    if (s.lock) {
-        const age = now - new Date(s.lock.since).getTime();
-        if (age < LOCK_STALE_MS) {
-            // 살아있는 락 — 같은 PID 인지 확인 (재진입 OK)
-            if (s.lock.pid === process.pid) return true;
-            console.log(`[Lock] 다른 프로세스 락 (PID ${s.lock.pid}, ${(age / 1000).toFixed(0)}s 전) — 진행 중단`);
-            return false;
-        }
-        console.log(`[Lock] 만료된 락 무시 (PID ${s.lock.pid}, ${(age / 1000).toFixed(0)}s 전)`);
+// state.json 의 lock 필드 read-modify-write 는 race condition 가능 (두 프로세스가 동시에 lock 없음을 보고 둘 다 lock 작성)
+// → 별도 lockfile 을 OS 원자적 `wx` (O_CREAT|O_EXCL) 로 생성. 단 하나의 프로세스만 성공.
+const LOCK_PATH = STATE_PATH + '.lock';
+
+function isPidAlive(pid) {
+    if (!pid || typeof pid !== 'number') return false;
+    try { process.kill(pid, 0); return true; } catch (e) {
+        if (e.code === 'EPERM') return true; // 권한 없음 = 다른 사용자 프로세스 존재
+        return false;
     }
-    s.lock = { pid: process.pid, since: nowLocal() };
-    write(s);
-    return true;
+}
+
+function acquireLock() {
+    const now = Date.now();
+    const lockData = JSON.stringify({ pid: process.pid, since: nowLocal() });
+    try {
+        const fd = fs.openSync(LOCK_PATH, 'wx');
+        try { fs.writeSync(fd, lockData); } finally { fs.closeSync(fd); }
+        // state.json lock 필드도 동기 (호환 / 진단용)
+        const s = read();
+        s.lock = { pid: process.pid, since: nowLocal() };
+        write(s);
+        return true;
+    } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        // 락파일이 이미 있음 — stale 검사
+        let existing = null;
+        try { existing = JSON.parse(fs.readFileSync(LOCK_PATH, 'utf-8')); } catch { /* 손상 */ }
+        if (!existing) {
+            // 파싱 실패 → 부서진 락파일. 정리하고 재시도
+            try { fs.unlinkSync(LOCK_PATH); } catch { }
+            return acquireLock();
+        }
+        const age = now - new Date(existing.since).getTime();
+        const alive = isPidAlive(existing.pid);
+        if (age >= LOCK_STALE_MS || !alive) {
+            console.log(`[Lock] 만료된 락 정리 (PID ${existing.pid}, ${(age / 1000).toFixed(0)}s, alive=${alive})`);
+            try { fs.unlinkSync(LOCK_PATH); } catch { }
+            return acquireLock();
+        }
+        if (existing.pid === process.pid) return true; // 재진입
+        console.log(`[Lock] 다른 프로세스 락 (PID ${existing.pid}, ${(age / 1000).toFixed(0)}s 전) — 진행 중단`);
+        return false;
+    }
 }
 
 function releaseLock() {
-    const s = read();
-    if (s.lock && s.lock.pid === process.pid) {
-        s.lock = null;
-        write(s);
-    }
+    try {
+        const raw = fs.readFileSync(LOCK_PATH, 'utf-8');
+        const existing = JSON.parse(raw);
+        if (existing.pid === process.pid) {
+            fs.unlinkSync(LOCK_PATH);
+        }
+    } catch { /* 락파일 없음/손상 — 무시 */ }
+    // state.json 호환 필드도 클리어
+    try {
+        const s = read();
+        if (s.lock && s.lock.pid === process.pid) {
+            s.lock = null;
+            write(s);
+        }
+    } catch { }
 }
 
 // 주간 요약 — 지난 7일 history 집계
